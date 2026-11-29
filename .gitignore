@@ -16,3 +16,8 @@ __pycache__/
 # VLA pipeline: downloaded by vla/setup_vla.sh
 vla/models/
 vla/third_party/
+
+# Local 3D PCD policy datasets, training runs, and eval videos/reports
+pcd_policy/datasets/
+pcd_policy/runs/
+pcd_policy/evals/

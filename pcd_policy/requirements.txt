@@ -1,0 +1,8 @@
+# Minimal dependencies for standalone 3D PCD policy inference & training.
+# (RoboCasa + robosuite + MuJoCo are only needed if running simulation eval/collection.)
+torch>=2.1.0
+numpy>=1.24.0
+scipy>=1.10.0
+pillow>=10.0.0
+imageio>=2.31.0
+imageio-ffmpeg>=0.4.9

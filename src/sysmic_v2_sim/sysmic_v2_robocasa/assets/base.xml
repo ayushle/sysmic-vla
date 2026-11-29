@@ -31,7 +31,7 @@
       <joint name="joint_mobile_forward" pos="0 0 0" axis="1 0 0" type="slide" limited="false" damping="0" armature="0" frictionloss="10" />
       <joint name="joint_mobile_side" pos="0 0 0" axis="0 1 0" type="slide" limited="false" damping="0" armature="0" frictionloss="10" />
       <joint name="joint_mobile_yaw" pos="0 0 0" axis="0 0 1" type="hinge" limited="false" damping="0" armature="5" frictionloss="10" />
-      <geom name="platform_col" type="box" pos="-4.04287e-09 -2.14291e-09 0.30952" size="0.2515 0.2515 0.28952" group="0" rgba="0.5 0.5 0.5 1" />
+      <geom name="platform_col" type="box" pos="-4.04287e-09 -2.14291e-09 0.1805" size="0.2515 0.2515 0.1605" group="0" rgba="0.5 0.5 0.5 1" />
       <body name="caster_FL" pos="0.21 0.21 0.084">
         <inertial pos="-0.022044 0.000421 -0.016634" quat="0.707107 0 0 0.707107" mass="0.297792" diaginertia="0.000263 0.000221 0.000194" />
         <joint name="passive_caster_FL_susp" type="slide" axis="0 0 1" limited="true" range="-0.004 0.004" stiffness="20000" springref="-0.0025" damping="200" armature="1" />
