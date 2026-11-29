@@ -77,29 +77,35 @@ MuJoCo files in `sysmic_v2_robocasa/assets/` (they share `assets/meshes/`):
 
 Details: [sysmic_v2_robocasa/README.md](src/sysmic_v2_sim/sysmic_v2_robocasa/README.md).
 
-## Multi-Object 3D PCD Manipulation Policy (`pcd_policy/`, No-IK)
+## Multi-Object 3D PCD Manipulation Policy (`pcd_policy/`, Zero-IK, 4 Unified Single-Arm + Two-Hand Skills)
 
-A lightweight, **zero-IK** 3D manipulation policy (`4.71M` params, `~19 MB` pretrained checkpoint in [`pcd_policy/checkpoints/sysmic_pcd_v1.pt`](pcd_policy/checkpoints/sysmic_pcd_v1.pt)) that consumes multi-object `.pcd` point clouds from [`vla/`](vla/README.md) (or single-view `head_camera` renders in RoboCasa) + SYSMIC's 13-DOF joint state and outputs smooth 20 Hz upper-body joint trajectories directly.
+A lightweight, **zero-IK** 3D manipulation policy (`~27 MB` unified 4-task checkpoint [`pcd_policy/checkpoints/sysmic_pcd_v3.pt`](pcd_policy/checkpoints/sysmic_pcd_v3.pt)) that consumes multi-object `.pcd` point clouds from [`vla/`](vla/README.md) (or single-view `head_camera` renders in RoboCasa) + SYSMIC's 13-DOF joint state and outputs smooth 20 Hz upper-body joint trajectories (`lift + both arms + both grippers`) directly.
 
-- **Verified benchmarks (zero IK, synthetic `sysmic-vla` depth noise, clutter):** **80.0%** (`16/20`, 95% grasp) on `SysmicCounterToTray`, **80.0%** (`16/20`, 80% grasp) on `SysmicPickPlaceCounter`, and **80.0%** (`8/10`) sequential multi-object counter clearing onto SYSMIC's onboard tray.
+- **Verified `sysmic_pcd_v3.pt` benchmarks (80 held-out eps, zero IK, synthetic `sysmic-vla` depth noise, clutter):**
+  - **Cooperative 2-Hand Single Plate/Bowl (`SysmicBimanualPlateToTray`):** **95.0%** (`19/20`: 10 plates + 9 bowls) · **85.0%** dual-rim grasp · zero counter-edge collisions via proprioceptive post-lift step-back
+  - **Simultaneous 2-Hand 2-Object (`SysmicBimanualDualToTray`):** **80.0%** (`16/20`) BOTH objects on tray · **85.0%** (`34/40`) per-object clear rate
+  - **Single-Arm Counter → Tray (`SysmicCounterToTray`):** **80.0%** (`16/20`, up to `90.0%`) · **Single-Arm Counter → Plate/Bowl (`SysmicPickPlaceCounter`):** **75.0%** (`15/20`)
 - **Quickstart (from repo root, `conda activate robocasa`):**
 
 ```bash
 pip install -r pcd_policy/requirements.txt
 
-# Closed-loop RoboCasa eval (no IK, single-view PCDs + depth noise)
-python -m pcd_policy.eval_pcd_policy \
-  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
-  --output-dir pcd_policy/evals/tray_eval \
-  --task SysmicCounterToTray --episodes 20 --save-videos 3
+# Watch cooperative 2-hand plate/bowl policy LIVE in interactive 3D MuJoCo (zero IK!)
+python -m pcd_policy.view_pcd_policy --task SysmicBimanualPlateToTray --episodes 5
 
-# Run directly on real vla/ .pcd outputs
+# Closed-loop RoboCasa eval (2-hand plate/bowl, zero IK, depth noise)
+python -m pcd_policy.eval_pcd_policy \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
+  --output-dir pcd_policy/evals/plate_eval \
+  --task SysmicBimanualPlateToTray --episodes 20 --save-videos 2
+
+# Run directly on real vla/ .pcd outputs (auto-uses BOTH hands for plate/bowl, 1 arm for mug!)
 python -m pcd_policy.multi_obj_runner \
   --mode real-pcd \
-  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
   --output-dir pcd_policy/evals/real_pcd \
   --pcd-folder /path/to/PCD_folder \
-  --tasks "mug->tray" "mug->plate"
+  --tasks "plate->tray" "bowl->tray" "mug->tray"
 ```
 
 Full setup, Python API for ROS 2 / real-robot integration, multi-object clearing, and retraining steps: **[pcd_policy/README.md](pcd_policy/README.md)** · Full benchmark report & per-episode tables: **[pcd_policy/BENCHMARK.md](pcd_policy/BENCHMARK.md)**.
