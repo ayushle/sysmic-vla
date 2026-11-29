@@ -77,6 +77,33 @@ MuJoCo files in `sysmic_v2_robocasa/assets/` (they share `assets/meshes/`):
 
 Details: [sysmic_v2_robocasa/README.md](src/sysmic_v2_sim/sysmic_v2_robocasa/README.md).
 
+## Multi-Object 3D PCD Manipulation Policy (`pcd_policy/`, No-IK)
+
+A lightweight, **zero-IK** 3D manipulation policy (`4.71M` params, `~19 MB` pretrained checkpoint in [`pcd_policy/checkpoints/sysmic_pcd_v1.pt`](pcd_policy/checkpoints/sysmic_pcd_v1.pt)) that consumes multi-object `.pcd` point clouds from [`vla/`](vla/README.md) (or single-view `head_camera` renders in RoboCasa) + SYSMIC's 13-DOF joint state and outputs smooth 20 Hz upper-body joint trajectories directly.
+
+- **Verified benchmarks (zero IK, synthetic `sysmic-vla` depth noise, clutter):** **80.0%** (`16/20`, 95% grasp) on `SysmicCounterToTray`, **80.0%** (`16/20`, 80% grasp) on `SysmicPickPlaceCounter`, and **80.0%** (`8/10`) sequential multi-object counter clearing onto SYSMIC's onboard tray.
+- **Quickstart (from repo root, `conda activate robocasa`):**
+
+```bash
+pip install -r pcd_policy/requirements.txt
+
+# Closed-loop RoboCasa eval (no IK, single-view PCDs + depth noise)
+python -m pcd_policy.eval_pcd_policy \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
+  --output-dir pcd_policy/evals/tray_eval \
+  --task SysmicCounterToTray --episodes 20 --save-videos 3
+
+# Run directly on real vla/ .pcd outputs
+python -m pcd_policy.multi_obj_runner \
+  --mode real-pcd \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
+  --output-dir pcd_policy/evals/real_pcd \
+  --pcd-folder /path/to/PCD_folder \
+  --tasks "mug->tray" "mug->plate"
+```
+
+Full setup, Python API for ROS 2 / real-robot integration, multi-object clearing, and retraining steps: **[pcd_policy/README.md](pcd_policy/README.md)** · Full benchmark report & per-episode tables: **[pcd_policy/BENCHMARK.md](pcd_policy/BENCHMARK.md)**.
+
 ## Run with ROS 2
 
 ```bash
