@@ -21,11 +21,16 @@ except ImportError:
 import numpy as np
 from scipy.spatial import cKDTree
 
-# Fixed default point budgets per role (total = 768 points -> very fast PointNet)
+# Fixed default point budgets per role (total = 1024 points -> very fast PointNet)
+#   role = 1.0 : primary pick target (or left-arm pick in simultaneous bimanual)
+#   role = 3.0 : secondary simultaneous pick target (right-arm pick; -1.0 when single-arm)
+#   role = 2.0 : destination receptacle (plate/bowl) or SYSMIC onboard carry tray
+#   role = 0.0 : surrounding clutter / obstacle objects (-1.0 when none)
 DEFAULT_N_PICK = 256
+DEFAULT_N_PICK2 = 256
 DEFAULT_N_PLACE = 256
 DEFAULT_N_OBSTACLE = 256
-DEFAULT_TOTAL_POINTS = DEFAULT_N_PICK + DEFAULT_N_PLACE + DEFAULT_N_OBSTACLE
+DEFAULT_TOTAL_POINTS = DEFAULT_N_PICK + DEFAULT_N_PICK2 + DEFAULT_N_PLACE + DEFAULT_N_OBSTACLE
 
 # Optical frame (+Z forward, +X right, +Y down) -> sensor frame (+X forward, +Y left, +Z up)
 _SENSOR_FROM_OPTICAL = np.array(
@@ -418,31 +423,44 @@ def build_role_tagged_pcd(
     pick_pts: np.ndarray,
     place_pts: np.ndarray,
     obstacle_pts_list: Sequence[np.ndarray] = (),
+    pick2_pts: np.ndarray | None = None,
     n_pick: int = DEFAULT_N_PICK,
+    n_pick2: int = DEFAULT_N_PICK2,
     n_place: int = DEFAULT_N_PLACE,
     n_obstacle: int = DEFAULT_N_OBSTACLE,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
-    """Assemble fixed-shape (N_total, 4) float32 tensor [x, y, z, role] in base_link frame."""
+    """Assemble fixed-shape (1024, 4) float32 tensor [x, y, z, role] in base_link frame.
+
+    Roles: 1.0=pick_1, 3.0=pick_2 (for simultaneous two-hand tasks, -1.0 if single-arm),
+           2.0=place/tray, 0.0=obstacles (-1.0 if none).
+    """
     rng = rng or np.random.default_rng(0)
     p_pick = downsample_fps(pick_pts, n_pick, rng=rng)
     p_place = downsample_fps(place_pts, n_place, rng=rng)
+
+    has_pick2 = pick2_pts is not None and len(pick2_pts) > 0
+    if has_pick2:
+        p_pick2 = downsample_fps(pick2_pts, n_pick2, rng=rng)
+    else:
+        p_pick2 = np.zeros((n_pick2, 3), dtype=np.float32)
 
     valid_obs = [np.asarray(o, dtype=np.float32).reshape(-1, 3) for o in obstacle_pts_list if len(o) > 0]
     if valid_obs:
         all_obs = np.concatenate(valid_obs, axis=0)
         p_obs = downsample_fps(all_obs, n_obstacle, rng=rng)
     else:
-        # When no extra obstacles exist, zero-pad with role = -1.0 (ignored/neutral)
         p_obs = np.zeros((n_obstacle, 3), dtype=np.float32)
 
     r_pick = np.full((n_pick, 1), 1.0, dtype=np.float32)
+    r_pick2 = np.full((n_pick2, 1), 3.0 if has_pick2 else -1.0, dtype=np.float32)
     r_place = np.full((n_place, 1), 2.0, dtype=np.float32)
     r_obs = np.full((n_obstacle, 1), 0.0 if valid_obs else -1.0, dtype=np.float32)
 
     return np.concatenate(
         [
             np.concatenate([p_pick, r_pick], axis=1),
+            np.concatenate([p_pick2, r_pick2], axis=1),
             np.concatenate([p_place, r_place], axis=1),
             np.concatenate([p_obs, r_obs], axis=1),
         ],
@@ -462,13 +480,12 @@ def augment_pcd_noise(
     rng = rng or np.random.default_rng()
     out = scene_pcd.copy()
     roles = out[:, 3]
-    # Perturb perceived pick/obstacle/receptacle points (keep tray/zero-pad cleaner)
     active = roles >= 0.0
     if not np.any(active):
         return out
 
-    # Per-role small rigid depth bias + Gaussian point jitter
-    for role_val in (0.0, 1.0, 2.0):
+    # Per-role small rigid depth bias + Gaussian point jitter (roles 0=obs, 1=pick1, 2=place, 3=pick2)
+    for role_val in (0.0, 1.0, 2.0, 3.0):
         m = roles == role_val
         if not np.any(m):
             continue

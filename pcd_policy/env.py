@@ -444,6 +444,268 @@ class SysmicCounterToTray(Kitchen):
         )
 
 
+class SysmicBimanualDualToTray(Kitchen):
+    """
+    Simultaneous two-hand hospitality counter-to-tray clearing task for SYSMIC 2.0.
+
+    Spawns two randomized graspable kitchen items (`obj_a`, `obj_b`) laterally
+    aligned in front of SYSMIC's left and right shoulders (~21 cm apart). Both
+    SO-101 arms simultaneously grasp their respective items, coordinate the shared
+    torso lift, and place both items onto SYSMIC's onboard carry tray together.
+    """
+
+    def __init__(
+        self,
+        obj_groups=None,
+        exclude_obj_groups=None,
+        num_distractors: int = 0,
+        *args,
+        **kwargs,
+    ):
+        self.obj_groups = (
+            DEFAULT_GRASPABLE_GROUPS if obj_groups is None else obj_groups
+        )
+        self.exclude_obj_groups = exclude_obj_groups
+        self.num_distractors = int(num_distractors)
+        super().__init__(*args, **kwargs)
+
+    def _setup_kitchen_references(self):
+        super()._setup_kitchen_references()
+        self.counter = self.register_fixture_ref(
+            "counter",
+            dict(
+                id=FixtureType.COUNTER_NON_CORNER,
+                size=(0.75, 0.50),
+                full_depth_region=True,
+            ),
+        )
+        self.init_robot_base_ref = self.counter
+
+    def get_ep_meta(self):
+        ep_meta = super().get_ep_meta()
+        a_lang = self.get_obj_lang("obj_a")
+        b_lang = self.get_obj_lang("obj_b")
+        ep_meta["lang"] = (
+            f"Simultaneously pick up the {a_lang} and the {b_lang} with both arms "
+            f"and place them on the robot tray."
+        )
+        return ep_meta
+
+    def _get_obj_cfgs(self):
+        cfgs = [
+            dict(
+                name="obj_a",
+                obj_groups=self.obj_groups,
+                exclude_obj_groups=self.exclude_obj_groups,
+                graspable=True,
+                max_size=(0.092, 0.092, 0.145),
+                object_scale=0.75,
+                init_robot_here=True,
+                placement=dict(
+                    fixture=self.counter,
+                    sample_region_kwargs=dict(
+                        top_size=(0.75, 0.50),
+                        full_depth_region=True,
+                    ),
+                    size=(0.035, 0.025),
+                    pos=(0.0, -1.0),
+                    offset=(-0.105, 0.08),
+                    ensure_object_boundary_in_range=False,
+                ),
+            ),
+            dict(
+                name="obj_b",
+                obj_groups=self.obj_groups,
+                exclude_obj_groups=self.exclude_obj_groups,
+                graspable=True,
+                max_size=(0.092, 0.092, 0.145),
+                object_scale=0.75,
+                placement=dict(
+                    fixture=self.counter,
+                    reuse_region_from="obj_a",
+                    size=(0.035, 0.025),
+                    pos=(0.0, -1.0),
+                    offset=(0.105, 0.08),
+                    ensure_object_boundary_in_range=False,
+                ),
+            ),
+        ]
+
+        for i in range(self.num_distractors):
+            cfgs.append(
+                dict(
+                    name=f"distr_{i}",
+                    obj_groups=self.obj_groups,
+                    exclude_obj_groups=self.exclude_obj_groups,
+                    graspable=True,
+                    max_size=(0.092, 0.092, 0.145),
+                    object_scale=0.75,
+                    placement=dict(
+                        fixture=self.counter,
+                        reuse_region_from="obj_a",
+                        size=(0.08, 0.05),
+                        pos=(0.0, -1.0),
+                        offset=(0.0, 0.19),
+                        ensure_object_boundary_in_range=False,
+                    ),
+                )
+            )
+        return cfgs
+
+    def _load_model(self, *args, **kwargs):
+        super()._load_model(*args, **kwargs)
+        if (
+            hasattr(self, "object_placements")
+            and "obj_a" in self.object_placements
+            and "obj_b" in self.object_placements
+        ):
+            pa = np.asarray(self.object_placements["obj_a"][0], dtype=float)
+            pb = np.asarray(self.object_placements["obj_b"][0], dtype=float)
+            mid_xy = 0.5 * (pa[:2] + pb[:2])
+            _recenter_sysmic_laterally(self, mid_xy)
+
+    def obj_in_tray_frame(self, obj_name: str) -> np.ndarray:
+        sim = self.sim
+        prefix = self.robots[0].robot_model.naming_prefix
+        base_bid = sim.model.body_name2id(f"{prefix}base_link")
+        base_pos = sim.data.body_xpos[base_bid]
+        base_rot = sim.data.body_xmat[base_bid].reshape(3, 3)
+        obj_pos = sim.data.body_xpos[self.obj_body_id[obj_name]]
+        return base_rot.T @ (obj_pos - base_pos)
+
+    def check_obj_on_tray(self, obj_name: str) -> bool:
+        local = self.obj_in_tray_frame(obj_name)
+        in_tray_xy = (0.085 <= local[0] <= 0.260) and (-0.240 <= local[1] <= 0.240)
+        in_tray_z = 0.480 <= local[2] <= 0.640
+        return bool(
+            in_tray_xy
+            and in_tray_z
+            and _both_grippers_far(self, obj_name, th=0.075)
+            and _neither_gripper_grasping(self, obj_name)
+        )
+
+    def bimanual_tray_count(self) -> int:
+        return int(self.check_obj_on_tray("obj_a")) + int(self.check_obj_on_tray("obj_b"))
+
+    def _check_success(self):
+        return bool(self.check_obj_on_tray("obj_a") and self.check_obj_on_tray("obj_b"))
+
+
+class SysmicBimanualPlateToTray(Kitchen):
+    """
+    Cooperative two-hand single-plate/bowl clearing task for SYSMIC 2.0.
+
+    Spawns a single wide kitchen plate or bowl (`obj`, ~17-21 cm wide) centered
+    between SYSMIC's left and right shoulders. Both SO-101 arms cooperate to
+    pinch opposite rims (`+y` left rim and `-y` right rim), lift it level using
+    the shared torso lift, and place it stably onto SYSMIC's onboard carry tray.
+    """
+
+    def __init__(
+        self,
+        obj_groups=("plate", "bowl"),
+        exclude_obj_groups=None,
+        num_distractors: int = 0,
+        *args,
+        **kwargs,
+    ):
+        self.obj_groups = obj_groups if obj_groups is not None else ("plate", "bowl")
+        self.exclude_obj_groups = exclude_obj_groups
+        self.num_distractors = int(num_distractors)
+        super().__init__(*args, **kwargs)
+
+    def _setup_kitchen_references(self):
+        super()._setup_kitchen_references()
+        self.counter = self.register_fixture_ref(
+            "counter",
+            dict(
+                id=FixtureType.COUNTER_NON_CORNER,
+                size=(0.75, 0.50),
+                full_depth_region=True,
+            ),
+        )
+        self.init_robot_base_ref = self.counter
+
+    def get_ep_meta(self):
+        ep_meta = super().get_ep_meta()
+        obj_lang = self.get_obj_lang("obj")
+        ep_meta["lang"] = (
+            f"Pick up the {obj_lang} with both hands and place it on the robot tray."
+        )
+        return ep_meta
+
+    def _get_obj_cfgs(self):
+        cfgs = [
+            dict(
+                name="obj",
+                obj_groups=self.obj_groups,
+                exclude_obj_groups=self.exclude_obj_groups,
+                object_scale=0.64,
+                init_robot_here=True,
+                placement=dict(
+                    fixture=self.counter,
+                    sample_region_kwargs=dict(
+                        top_size=(0.75, 0.50),
+                        full_depth_region=True,
+                    ),
+                    size=(0.04, 0.03),
+                    pos=(0.0, -1.0),
+                    offset=(0.0, 0.08),
+                    ensure_object_boundary_in_range=False,
+                ),
+            )
+        ]
+
+        for i in range(self.num_distractors):
+            cfgs.append(
+                dict(
+                    name=f"distr_{i}",
+                    obj_groups=DEFAULT_GRASPABLE_GROUPS,
+                    graspable=True,
+                    max_size=(0.09, 0.09, 0.14),
+                    object_scale=0.75,
+                    placement=dict(
+                        fixture=self.counter,
+                        reuse_region_from="obj",
+                        size=(0.12, 0.05),
+                        pos=(0.0, -1.0),
+                        offset=(0.0, 0.21),
+                        ensure_object_boundary_in_range=False,
+                    ),
+                )
+            )
+        return cfgs
+
+    def _load_model(self, *args, **kwargs):
+        super()._load_model(*args, **kwargs)
+        if hasattr(self, "object_placements") and "obj" in self.object_placements:
+            obj_pos = np.asarray(self.object_placements["obj"][0], dtype=float)
+            _recenter_sysmic_laterally(self, obj_pos[:2])
+
+    def obj_in_tray_frame(self, obj_name: str = "obj") -> np.ndarray:
+        sim = self.sim
+        prefix = self.robots[0].robot_model.naming_prefix
+        base_bid = sim.model.body_name2id(f"{prefix}base_link")
+        base_pos = sim.data.body_xpos[base_bid]
+        base_rot = sim.data.body_xmat[base_bid].reshape(3, 3)
+        obj_pos = sim.data.body_xpos[self.obj_body_id[obj_name]]
+        return base_rot.T @ (obj_pos - base_pos)
+
+    def _check_success(self):
+        local = self.obj_in_tray_frame("obj")
+        in_tray_xy = (0.075 <= local[0] <= 0.275) and (-0.19 <= local[1] <= 0.19)
+        in_tray_z = 0.485 <= local[2] <= 0.640
+        obj_rot = self.sim.data.body_xmat[self.obj_body_id["obj"]].reshape(3, 3)
+        upright = float(obj_rot[2, 2]) >= 0.78
+        return bool(
+            in_tray_xy
+            and in_tray_z
+            and upright
+            and _both_grippers_far(self, "obj", th=0.075)
+            and _neither_gripper_grasping(self, "obj")
+        )
+
+
 def make_sysmic_env(
     task: str = "SysmicPickPlaceCounter",
     camera_map: Mapping[str, str] = DEFAULT_CAMERA_MAP,

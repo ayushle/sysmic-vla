@@ -174,6 +174,433 @@ def _object_z_bounds(env, obj_name: str) -> tuple[float, float, float]:
     return zc, zc + float(obj.bottom_offset[2]), zc + float(obj.top_offset[2])
 
 
+def solve_bimanual_shared_lift_ik(
+    env,
+    target_left: np.ndarray,
+    target_right: np.ndarray,
+    q6_l_init: np.ndarray,
+    q6_r_init: np.ndarray,
+    lift_candidates: tuple[float, ...],
+    desired_dir: np.ndarray,
+    ori_weight: float = 0.05,
+    max_nfev: int = 100,
+) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Solve synchronized dual-arm IK sharing one exact `lift_joint` value.
+
+    Returns (max_err_m, best_lift, q5_left, q5_right).
+    """
+    best_err = float("inf")
+    best_lift = float(lift_candidates[0])
+    best_ql = q6_l_init[1:6].copy()
+    best_qr = q6_r_init[1:6].copy()
+
+    for lf in lift_candidates:
+        lf_c = float(np.clip(lf, 0.005, 0.440))
+        lb = (max(0.001, lf_c - 0.001), min(0.445, lf_c + 0.001))
+        ql_seed = q6_l_init.copy()
+        qr_seed = q6_r_init.copy()
+        ql_seed[0] = lf_c
+        qr_seed[0] = lf_c
+        el, ql = solve_sysmic_ik(
+            env, "left", target_left, ql_seed, desired_dir=desired_dir,
+            lift_bounds=lb, lift_pref=lf_c, ori_weight=ori_weight, max_nfev=max_nfev,
+        )
+        er, qr = solve_sysmic_ik(
+            env, "right", target_right, qr_seed, desired_dir=desired_dir,
+            lift_bounds=lb, lift_pref=lf_c, ori_weight=ori_weight, max_nfev=max_nfev,
+        )
+        worst = max(el, er)
+        if worst < best_err:
+            best_err = worst
+            best_lift = float(0.5 * (ql[0] + qr[0]))
+            best_ql = ql[1:6].copy()
+            best_qr = qr[1:6].copy()
+        if worst < 0.005:
+            break
+    return best_err, best_lift, best_ql, best_qr
+
+
+def collect_bimanual_episode(
+    env,
+    max_ik_err_m: float = 0.018,
+) -> tuple[bool, str, str, list[dict]]:
+    """Run one synchronized two-hand IK episode for `SysmicBimanualDualToTray`."""
+    env.reset()
+    settle_sysmic_ready(env, lift=DEFAULT_READY_LIFT)
+
+    traj: list[dict] = []
+    last_cmd = READY_ACTION_13DOF.copy().astype(np.float64)
+
+    def record_and_step(act13: np.ndarray):
+        nonlocal last_cmd
+        state = get_state_13dof(env)
+        act = np.asarray(act13, dtype=np.float32).reshape(13)
+        last_cmd = act.astype(np.float64).copy()
+        traj.append(
+            {
+                "state": state,
+                "action": act.copy(),
+                "qpos": env.sim.data.qpos.copy(),
+                "qvel": env.sim.data.qvel.copy(),
+            }
+        )
+        step_13dof(env, act)
+
+    def build_bi_cmd(lift: float, q5_l: np.ndarray, q5_r: np.ndarray, jaw_l: float, jaw_r: float) -> np.ndarray:
+        cmd = READY_ACTION_13DOF.copy()
+        cmd[0] = float(lift)
+        cmd[1:6] = q5_l.astype(np.float32)
+        cmd[6:11] = q5_r.astype(np.float32)
+        cmd[11] = float(jaw_l)
+        cmd[12] = float(jaw_r)
+        return cmd
+
+    def move_smooth(target_cmd: np.ndarray, steps: int):
+        start_cmd = get_state_13dof(env).astype(np.float64)
+        g_start_l, g_start_r = float(last_cmd[11]), float(last_cmd[12])
+        tgt = target_cmd.astype(np.float64)
+        for i in range(steps):
+            alpha = float(i + 1) / float(steps)
+            s = alpha * alpha * (3.0 - 2.0 * alpha)
+            cmd = start_cmd + s * (tgt - start_cmd)
+            cmd[11] = g_start_l + alpha * (tgt[11] - g_start_l)
+            cmd[12] = g_start_r + alpha * (tgt[12] - g_start_r)
+            record_and_step(cmd)
+
+    for _ in range(2):
+        record_and_step(READY_ACTION_13DOF)
+
+    # Identify which object sits on SYSMIC's +y (left) vs -y (right) side
+    la = env.obj_in_tray_frame("obj_a")
+    lb = env.obj_in_tray_frame("obj_b")
+    if la[1] >= lb[1]:
+        left_name, right_name = "obj_a", "obj_b"
+    else:
+        left_name, right_name = "obj_b", "obj_a"
+
+    l_id = env.obj_body_id[left_name]
+    r_id = env.obj_body_id[right_name]
+    l_pos = env.sim.data.body_xpos[l_id].copy()
+    r_pos = env.sim.data.body_xpos[r_id].copy()
+
+    l_cz, l_bz, l_tz = _object_z_bounds(env, left_name)
+    r_cz, r_bz, r_tz = _object_z_bounds(env, right_name)
+    l_half = max(l_cz - float(l_bz), 0.015)
+    r_half = max(r_cz - float(r_bz), 0.015)
+    l_top = max(l_tz, float(l_bz) + 2.0 * l_half)
+    r_top = max(r_tz, float(r_bz) + 2.0 * r_half)
+
+    base_pos, base_rot = _robot_frame(env)
+    fwd = base_rot[:, 0]
+    pick_dir = 0.55 * fwd + np.array([0.0, 0.0, -0.835])
+    tray_dir = 0.30 * fwd + np.array([0.0, 0.0, -0.954])
+
+    l_grasp_z = max(float(l_bz) + 0.016, l_cz - 0.002)
+    r_grasp_z = max(float(r_bz) + 0.016, r_cz - 0.002)
+    l_clear_z = max(l_top + 0.085, l_grasp_z + 0.085)
+    r_clear_z = max(r_top + 0.085, r_grasp_z + 0.085)
+    clear_z = max(l_clear_z, r_clear_z)
+
+    l_above = np.array([l_pos[0], l_pos[1], clear_z])
+    r_above = np.array([r_pos[0], r_pos[1], clear_z])
+    l_grasp = np.array([l_pos[0], l_pos[1], l_grasp_z])
+    r_grasp = np.array([r_pos[0], r_pos[1], r_grasp_z])
+
+    st0 = get_state_13dof(env)
+    q6_l0 = np.concatenate([[st0[0]], st0[1:6]]).astype(np.float64)
+    q6_r0 = np.concatenate([[st0[0]], st0[6:11]]).astype(np.float64)
+
+    err_ab, lf_ab, ql_ab, qr_ab = solve_bimanual_shared_lift_ik(
+        env, l_above, r_above, q6_l0, q6_r0,
+        lift_candidates=(0.35, 0.39, 0.30, 0.43), desired_dir=pick_dir, ori_weight=0.04,
+    )
+    if err_ab > max_ik_err_m * 1.5:
+        return False, f"bi_ik_above_{err_ab*1000:.1f}mm", "both", traj
+
+    q6_l_ab = np.concatenate([[lf_ab], ql_ab])
+    q6_r_ab = np.concatenate([[lf_ab], qr_ab])
+    err_gr, lf_gr, ql_gr, qr_gr = solve_bimanual_shared_lift_ik(
+        env, l_grasp, r_grasp, q6_l_ab, q6_r_ab,
+        lift_candidates=(0.30, 0.26, 0.34, 0.22, 0.38), desired_dir=pick_dir, ori_weight=0.06,
+    )
+    if err_gr > max_ik_err_m:
+        return False, f"bi_ik_grasp_{err_gr*1000:.1f}mm", "both", traj
+
+    # Synchronized carry-tray waypoints: left half y=+0.115, right half y=-0.115
+    l_ht = base_pos + base_rot @ np.array([0.165, 0.115, max(0.98, clear_z - 0.02)])
+    r_ht = base_pos + base_rot @ np.array([0.165, -0.115, max(0.98, clear_z - 0.02)])
+    l_at = base_pos + base_rot @ np.array([0.165, 0.115, 0.66 + l_half])
+    r_at = base_pos + base_rot @ np.array([0.165, -0.115, 0.66 + r_half])
+    l_dr = base_pos + base_rot @ np.array([0.165, 0.115, 0.525 + l_half])
+    r_dr = base_pos + base_rot @ np.array([0.165, -0.115, 0.525 + r_half])
+
+    err_ht, lf_ht, ql_ht, qr_ht = solve_bimanual_shared_lift_ik(
+        env, l_ht, r_ht, q6_l_ab, q6_r_ab,
+        lift_candidates=(0.38, 0.34, 0.42), desired_dir=tray_dir, ori_weight=0.03,
+    )
+    if err_ht > max_ik_err_m * 2.0:
+        return False, f"bi_ik_high_tray_{err_ht*1000:.1f}mm", "both", traj
+
+    q6_l_ht = np.concatenate([[lf_ht], ql_ht])
+    q6_r_ht = np.concatenate([[lf_ht], qr_ht])
+    err_at, lf_at, ql_at, qr_at = solve_bimanual_shared_lift_ik(
+        env, l_at, r_at, q6_l_ht, q6_r_ht,
+        lift_candidates=(0.14, 0.18, 0.10, 0.22), desired_dir=tray_dir, ori_weight=0.04,
+    )
+    if err_at > max_ik_err_m * 2.0:
+        return False, f"bi_ik_above_tray_{err_at*1000:.1f}mm", "both", traj
+
+    q6_l_at = np.concatenate([[lf_at], ql_at])
+    q6_r_at = np.concatenate([[lf_at], qr_at])
+    err_dr, lf_dr, ql_dr, qr_dr = solve_bimanual_shared_lift_ik(
+        env, l_dr, r_dr, q6_l_at, q6_r_at,
+        lift_candidates=(0.02, 0.06, 0.10, 0.14), desired_dir=tray_dir, ori_weight=0.04,
+    )
+    if err_dr > max_ik_err_m * 2.0:
+        return False, f"bi_ik_drop_tray_{err_dr*1000:.1f}mm", "both", traj
+
+    # 1. Simultaneous hover above both objects
+    move_smooth(build_bi_cmd(lf_ab, ql_ab, qr_ab, OPEN_JAW_RAD, OPEN_JAW_RAD), steps=18)
+    # 2. Simultaneous descend to grasp
+    move_smooth(build_bi_cmd(lf_gr, ql_gr, qr_gr, OPEN_JAW_RAD, OPEN_JAW_RAD), steps=16)
+    for _ in range(3):
+        record_and_step(build_bi_cmd(lf_gr, ql_gr, qr_gr, OPEN_JAW_RAD, OPEN_JAW_RAD))
+    # 3. Simultaneous pinch & verify BOTH grasps
+    move_smooth(build_bi_cmd(lf_gr, ql_gr, qr_gr, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=12)
+    for _ in range(4):
+        record_and_step(build_bi_cmd(lf_gr, ql_gr, qr_gr, CLOSE_JAW_RAD, CLOSE_JAW_RAD))
+
+    l_grasped = env._check_grasp(env.robots[0].gripper["left"], env.objects[left_name])
+    r_grasped = env._check_grasp(env.robots[0].gripper["right"], env.objects[right_name])
+    if not (l_grasped and r_grasped):
+        return False, f"bi_grasp_missed_L={l_grasped}_R={r_grasped}", "both", traj
+
+    # 4. Simultaneous lift straight up & verify BOTH lifted
+    move_smooth(build_bi_cmd(lf_ab, ql_ab, qr_ab, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=14)
+    l_lift = float(env.sim.data.body_xpos[l_id][2]) - float(l_pos[2])
+    r_lift = float(env.sim.data.body_xpos[r_id][2]) - float(r_pos[2])
+    if min(l_lift, r_lift) < 0.03:
+        return False, f"bi_lift_slipped_L={l_lift*1000:.1f}_R={r_lift*1000:.1f}mm", "both", traj
+
+    # 5. Simultaneous transit high over tray -> lower into tray
+    move_smooth(build_bi_cmd(lf_ht, ql_ht, qr_ht, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=18)
+    move_smooth(build_bi_cmd(lf_at, ql_at, qr_at, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=18)
+    l_hold = env._check_grasp(env.robots[0].gripper["left"], env.objects[left_name])
+    r_hold = env._check_grasp(env.robots[0].gripper["right"], env.objects[right_name])
+    if not (l_hold and r_hold):
+        return False, f"bi_dropped_in_transfer_L={l_hold}_R={r_hold}", "both", traj
+
+    # 6. Lower to tray drop height & simultaneous release
+    move_smooth(build_bi_cmd(lf_dr, ql_dr, qr_dr, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=14)
+    move_smooth(build_bi_cmd(lf_dr, ql_dr, qr_dr, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=10)
+    for _ in range(6):
+        record_and_step(build_bi_cmd(lf_dr, ql_dr, qr_dr, RELEASE_JAW_RAD, RELEASE_JAW_RAD))
+
+    # 7. Simultaneous retreat back to READY
+    move_smooth(build_bi_cmd(lf_at, ql_at, qr_at, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=12)
+    move_smooth(build_bi_cmd(lf_ht, ql_ht, qr_ht, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=14)
+    move_smooth(READY_ACTION_13DOF, steps=14)
+    for _ in range(4):
+        record_and_step(READY_ACTION_13DOF)
+
+    if not env._check_success():
+        cnt = env.bimanual_tray_count()
+        return False, f"bi_tray_check_failed_count={cnt}of2", "both", traj
+
+    return True, "ok", "both", traj
+
+
+def collect_bimanual_plate_episode(
+    env,
+    max_ik_err_m: float = 0.018,
+) -> tuple[bool, str, str, list[dict]]:
+    """Run one cooperative two-hand IK episode for `SysmicBimanualPlateToTray` (plate/bowl)."""
+    env.reset()
+    settle_sysmic_ready(env, lift=DEFAULT_READY_LIFT)
+
+    traj: list[dict] = []
+    last_cmd = READY_ACTION_13DOF.copy().astype(np.float64)
+
+    def record_and_step(act13: np.ndarray):
+        nonlocal last_cmd
+        state = get_state_13dof(env)
+        act = np.asarray(act13, dtype=np.float32).reshape(13)
+        last_cmd = act.astype(np.float64).copy()
+        traj.append(
+            {
+                "state": state,
+                "action": act.copy(),
+                "qpos": env.sim.data.qpos.copy(),
+                "qvel": env.sim.data.qvel.copy(),
+            }
+        )
+        step_13dof(env, act)
+
+    def build_bi_cmd(lift: float, q5_l: np.ndarray, q5_r: np.ndarray, jaw_l: float, jaw_r: float) -> np.ndarray:
+        cmd = READY_ACTION_13DOF.copy()
+        cmd[0] = float(lift)
+        cmd[1:6] = q5_l.astype(np.float32)
+        cmd[6:11] = q5_r.astype(np.float32)
+        cmd[11] = float(jaw_l)
+        cmd[12] = float(jaw_r)
+        return cmd
+
+    def move_smooth(target_cmd: np.ndarray, steps: int):
+        start_cmd = get_state_13dof(env).astype(np.float64)
+        g_start_l, g_start_r = float(last_cmd[11]), float(last_cmd[12])
+        tgt = target_cmd.astype(np.float64)
+        for i in range(steps):
+            alpha = float(i + 1) / float(steps)
+            s = alpha * alpha * (3.0 - 2.0 * alpha)
+            cmd = start_cmd + s * (tgt - start_cmd)
+            cmd[11] = g_start_l + alpha * (tgt[11] - g_start_l)
+            cmd[12] = g_start_r + alpha * (tgt[12] - g_start_r)
+            record_and_step(cmd)
+
+    for _ in range(2):
+        record_and_step(READY_ACTION_13DOF)
+
+    obj_id = env.obj_body_id["obj"]
+    obj_pos = env.sim.data.body_xpos[obj_id].copy()
+    cz, bz, tz = _object_z_bounds(env, "obj")
+    thick = max(float(tz - bz), 0.010)
+    sz = np.asarray(env.objects["obj"].size, dtype=float)
+    # Lateral radius along SYSMIC's left/right axis
+    rad = float(np.clip(0.5 * max(sz[0], sz[1]), 0.055, 0.125))
+    rim_y = max(rad - min(0.012, 0.14 * rad), 0.048)
+    # Slight symmetric inward squeeze during lift & carry stabilizes thin ceramic rims
+    squeeze_y = max(rim_y - (0.004 if thick < 0.035 else 0.002), 0.045)
+
+    base_pos, base_rot = _robot_frame(env)
+    fwd = base_rot[:, 0]
+    left_vec = base_rot[:, 1]
+    pick_dir = 0.40 * fwd + np.array([0.0, 0.0, -0.916])
+    tray_dir = 0.25 * fwd + np.array([0.0, 0.0, -0.968])
+
+    grasp_z = float(bz) + min(0.028, max(0.009, 0.55 * thick))
+    clear_z = max(float(tz) + 0.085, grasp_z + 0.085)
+
+    l_above = np.array([obj_pos[0], obj_pos[1], clear_z]) + rim_y * left_vec
+    r_above = np.array([obj_pos[0], obj_pos[1], clear_z]) - rim_y * left_vec
+    l_grasp = np.array([obj_pos[0], obj_pos[1], grasp_z]) + rim_y * left_vec
+    r_grasp = np.array([obj_pos[0], obj_pos[1], grasp_z]) - rim_y * left_vec
+    l_lift = np.array([obj_pos[0], obj_pos[1], clear_z]) + squeeze_y * left_vec
+    r_lift = np.array([obj_pos[0], obj_pos[1], clear_z]) - squeeze_y * left_vec
+
+    st0 = get_state_13dof(env)
+    q6_l0 = np.concatenate([[st0[0]], st0[1:6]]).astype(np.float64)
+    q6_r0 = np.concatenate([[st0[0]], st0[6:11]]).astype(np.float64)
+
+    err_ab, lf_ab, ql_ab, qr_ab = solve_bimanual_shared_lift_ik(
+        env, l_above, r_above, q6_l0, q6_r0,
+        lift_candidates=(0.35, 0.40, 0.30, 0.43), desired_dir=pick_dir, ori_weight=0.04,
+    )
+    if err_ab > max_ik_err_m * 1.8:
+        return False, f"plate_ik_above_{err_ab*1000:.1f}mm", "both", traj
+
+    q6_l_ab = np.concatenate([[lf_ab], ql_ab])
+    q6_r_ab = np.concatenate([[lf_ab], qr_ab])
+    err_gr, lf_gr, ql_gr, qr_gr = solve_bimanual_shared_lift_ik(
+        env, l_grasp, r_grasp, q6_l_ab, q6_r_ab,
+        lift_candidates=(0.28, 0.24, 0.32, 0.36, 0.20), desired_dir=pick_dir, ori_weight=0.05,
+    )
+    if err_gr > max_ik_err_m * 1.3:
+        return False, f"plate_ik_grasp_{err_gr*1000:.1f}mm", "both", traj
+
+    err_li, lf_li, ql_li, qr_li = solve_bimanual_shared_lift_ik(
+        env, l_lift, r_lift, q6_l_ab, q6_r_ab,
+        lift_candidates=(0.38, 0.42, 0.34), desired_dir=pick_dir, ori_weight=0.04,
+    )
+    if err_li > max_ik_err_m * 1.8:
+        return False, f"plate_ik_lift_{err_li*1000:.1f}mm", "both", traj
+
+    # Carry plate/bowl level over center of onboard carry tray [0.155, 0.0, z]
+    # Keep squeeze_y all the way to release so jaws never slide off the rim early!
+    l_ht = base_pos + base_rot @ np.array([0.158, squeeze_y, max(0.99, clear_z)])
+    r_ht = base_pos + base_rot @ np.array([0.158, -squeeze_y, max(0.99, clear_z)])
+    drop_base_z = 0.514 + min(0.028, max(0.009, 0.55 * thick))
+    l_at = base_pos + base_rot @ np.array([0.158, squeeze_y, drop_base_z + 0.14])
+    r_at = base_pos + base_rot @ np.array([0.158, -squeeze_y, drop_base_z + 0.14])
+    l_dr = base_pos + base_rot @ np.array([0.158, squeeze_y, drop_base_z])
+    r_dr = base_pos + base_rot @ np.array([0.158, -squeeze_y, drop_base_z])
+
+    q6_l_li = np.concatenate([[lf_li], ql_li])
+    q6_r_li = np.concatenate([[lf_li], qr_li])
+    err_ht, lf_ht, ql_ht, qr_ht = solve_bimanual_shared_lift_ik(
+        env, l_ht, r_ht, q6_l_li, q6_r_li,
+        lift_candidates=(0.38, 0.34, 0.42), desired_dir=tray_dir, ori_weight=0.04,
+    )
+    if err_ht > max_ik_err_m * 2.0:
+        return False, f"plate_ik_high_tray_{err_ht*1000:.1f}mm", "both", traj
+
+    q6_l_ht = np.concatenate([[lf_ht], ql_ht])
+    q6_r_ht = np.concatenate([[lf_ht], qr_ht])
+    err_at, lf_at, ql_at, qr_at = solve_bimanual_shared_lift_ik(
+        env, l_at, r_at, q6_l_ht, q6_r_ht,
+        lift_candidates=(0.14, 0.18, 0.10, 0.22), desired_dir=tray_dir, ori_weight=0.04,
+    )
+    if err_at > max_ik_err_m * 2.0:
+        return False, f"plate_ik_above_tray_{err_at*1000:.1f}mm", "both", traj
+
+    q6_l_at = np.concatenate([[lf_at], ql_at])
+    q6_r_at = np.concatenate([[lf_at], qr_at])
+    err_dr, lf_dr, ql_dr, qr_dr = solve_bimanual_shared_lift_ik(
+        env, l_dr, r_dr, q6_l_at, q6_r_at,
+        lift_candidates=(0.02, 0.06, 0.10, 0.14), desired_dir=tray_dir, ori_weight=0.04,
+    )
+    if err_dr > max_ik_err_m * 2.0:
+        return False, f"plate_ik_drop_tray_{err_dr*1000:.1f}mm", "both", traj
+
+    # 1. Hover over opposite rims (jaws open)
+    move_smooth(build_bi_cmd(lf_ab, ql_ab, qr_ab, OPEN_JAW_RAD, OPEN_JAW_RAD), steps=18)
+    # 2. Descend onto opposite rims
+    move_smooth(build_bi_cmd(lf_gr, ql_gr, qr_gr, OPEN_JAW_RAD, OPEN_JAW_RAD), steps=16)
+    for _ in range(3):
+        record_and_step(build_bi_cmd(lf_gr, ql_gr, qr_gr, OPEN_JAW_RAD, OPEN_JAW_RAD))
+    # 3. Simultaneous pinch on opposite rims & verify BOTH hands grasped
+    move_smooth(build_bi_cmd(lf_gr, ql_gr, qr_gr, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=12)
+    for _ in range(4):
+        record_and_step(build_bi_cmd(lf_gr, ql_gr, qr_gr, CLOSE_JAW_RAD, CLOSE_JAW_RAD))
+
+    l_grasped = env._check_grasp(env.robots[0].gripper["left"], env.objects["obj"])
+    r_grasped = env._check_grasp(env.robots[0].gripper["right"], env.objects["obj"])
+    if not (l_grasped and r_grasped):
+        return False, f"plate_grasp_missed_L={l_grasped}_R={r_grasped}", "both", traj
+
+    # 4. Simultaneous level lift
+    move_smooth(build_bi_cmd(lf_li, ql_li, qr_li, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=16)
+    lift_m = float(env.sim.data.body_xpos[obj_id][2]) - float(obj_pos[2])
+    if lift_m < 0.04:
+        return False, f"plate_lift_slipped_{lift_m*1000:.1f}mm", "both", traj
+
+    # 5. Carry level back over tray -> lower onto tray
+    move_smooth(build_bi_cmd(lf_ht, ql_ht, qr_ht, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=18)
+    move_smooth(build_bi_cmd(lf_at, ql_at, qr_at, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=18)
+    l_hold = env._check_grasp(env.robots[0].gripper["left"], env.objects["obj"])
+    r_hold = env._check_grasp(env.robots[0].gripper["right"], env.objects["obj"])
+    if not (l_hold and r_hold):
+        return False, f"plate_dropped_in_transfer_L={l_hold}_R={r_hold}", "both", traj
+
+    move_smooth(build_bi_cmd(lf_dr, ql_dr, qr_dr, CLOSE_JAW_RAD, CLOSE_JAW_RAD), steps=14)
+    # 6. Simultaneous release & retreat
+    move_smooth(build_bi_cmd(lf_dr, ql_dr, qr_dr, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=10)
+    for _ in range(6):
+        record_and_step(build_bi_cmd(lf_dr, ql_dr, qr_dr, RELEASE_JAW_RAD, RELEASE_JAW_RAD))
+
+    move_smooth(build_bi_cmd(lf_at, ql_at, qr_at, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=12)
+    move_smooth(build_bi_cmd(lf_ht, ql_ht, qr_ht, RELEASE_JAW_RAD, RELEASE_JAW_RAD), steps=14)
+    move_smooth(READY_ACTION_13DOF, steps=14)
+    for _ in range(4):
+        record_and_step(READY_ACTION_13DOF)
+
+    if not env._check_success():
+        loc = env.obj_in_tray_frame("obj")
+        rot = env.sim.data.body_xmat[obj_id].reshape(3, 3)
+        return False, f"plate_tray_failed_local={np.round(loc, 3).tolist()}_upz={rot[2,2]:.2f}", "both", traj
+
+    return True, "ok", "both", traj
+
+
 def collect_single_episode(
     env,
     task: str,
@@ -184,6 +611,10 @@ def collect_single_episode(
 
     Returns (success, reason, chosen_side, trajectory).
     """
+    if task == "SysmicBimanualDualToTray":
+        return collect_bimanual_episode(env, max_ik_err_m=max(max_ik_err_m, 0.018))
+    if task == "SysmicBimanualPlateToTray":
+        return collect_bimanual_plate_episode(env, max_ik_err_m=max(max_ik_err_m, 0.018))
     env.reset()
     settle_sysmic_ready(env, lift=DEFAULT_READY_LIFT)
 

@@ -8,25 +8,30 @@ Instead of solving inverse kinematics at runtime or installing heavy end-to-end 
 
 ## Architecture
 
-- **Input 1 — Role-Tagged Multi-Object PCD `(768, 4)` in SYSMIC `base_link` frame (`[x, y, z, role]`):**
-  - `role = 1.0` (`256` pts): target object to pick (FPS-downsampled)
+- **Input 1 — Role-Tagged Multi-Object PCD `(1024, 4)` in SYSMIC `base_link` frame (`[x, y, z, role]`):**
+  - `role = 1.0` (`256` pts): primary pick target (single-arm target, **or** left-arm pick target in simultaneous two-hand mode)
+  - `role = 3.0` (`256` pts): secondary simultaneous pick target (right-arm pick in simultaneous two-hand mode; `-1.0` when single-arm)
   - `role = 2.0` (`256` pts): destination receptacle (counter plate/bowl) **or** SYSMIC's onboard carry tray (`x ∈ [0.115, 0.235], y ∈ [-0.20, +0.20], z = 0.496 m`)
   - `role = 0.0` (`256` pts): surrounding clutter / obstacle objects (`-1.0` if none)
 - **Input 2 — Proprioceptive Joint History `(8, 13)`:** last 8 frames (0.4 s @ 20 Hz) of SYSMIC's 13-DOF upper-body URDF joints:
   `[lift_joint, arm_left_{pan,shoulder,elbow,wrist_flex,wrist_roll}, arm_right_{pan,shoulder,elbow,wrist_flex,wrist_roll}, arm_left_gripper_joint, arm_right_gripper_joint]`
-- **Model:** Shared Role-Aware PointNet encoder + pairwise pick→place geometry token + 4-layer Action-Chunking Transformer (`chunk_size=30`) with ACT temporal ensembling (`k=0.01`).
-- **Pretrained Checkpoint Included:** [`checkpoints/sysmic_pcd_v1.pt`](checkpoints/sysmic_pcd_v1.pt) (`~19 MB`, trained 16,000 steps / 14.5 min on an RTX 5050 Laptop GPU over 160 verified multi-object RoboCasa demos).
+- **Model:** Single-pass Role-Aware PointNet encoder + pairwise dual-pick→place geometry token + Action-Chunking Transformer (`chunk_size=30`) with ACT temporal ensembling (`k=0.01`).
+- **Pretrained Checkpoints Included:**
+  - **[`checkpoints/sysmic_pcd_v3.pt`](checkpoints/sysmic_pcd_v3.pt) (Recommended, `~27 MB`, `6.82M` params, 6-layer):** Unified **4-task** policy (**cooperative 2-hand single plate/bowl** + **simultaneous 2-hand 2-object** + **single-arm Counter→Tray** + **single-arm Counter→Plate/Bowl**) trained 36,000 steps on 317 verified demos (`temporal_ensemble_coeff=0.25`).
+  - **[`checkpoints/sysmic_pcd_v2.pt`](checkpoints/sysmic_pcd_v2.pt) (`~27 MB`, 6-layer):** 3-task unified policy (240 demos).
+  - **[`checkpoints/sysmic_pcd_v1.pt`](checkpoints/sysmic_pcd_v1.pt) (`~19 MB`, 4-layer):** Single-arm left/right policy (160 demos).
 
 ### Verified Closed-Loop Benchmarks (Zero IK, Single-View `head_camera` PCD + Synthetic `sysmic-vla` Depth Noise)
 
-> Full per-episode tables, training curve, failure analysis, and real `.pcd` audit: **[BENCHMARK.md](BENCHMARK.md)**.
+> Full per-episode tables, training curves, failure analysis, and real `.pcd` audit: **[BENCHMARK.md](BENCHMARK.md)**.
 
-| Benchmark | Closed-Loop Success | Grasp Rate | Notes |
-|---|---:|---:|---|
-| `SysmicCounterToTray` (20 held-out eps) | **16 / 20 (80.0%)** | **95.0%** | 9 layouts, 10 styles, 28 graspable categories, 1 clutter distractor |
-| `SysmicPickPlaceCounter` (20 held-out eps) | **16 / 20 (80.0%)** | **80.0%** | 84.2% (16/19) on visible PCDs; counter object → plate/bowl |
-| Multi-Object Sequential Clearing (5 eps × 2 objs) | **8 / 10 (80.0%) objs** | — | **3/5** full 2/2 sweeps onto carry tray with PCD-only base docking |
-| Real `vla/` `.pcd` Folder (`bowl`, `fork`, `mug`, `plate`, `spoon`) | **Verified** | — | Automatic outlier cleaning, optical→`base_link` FK, base docking shift, 30-step policy chunks |
+| Checkpoint | Benchmark (20 held-out eps each) | Closed-Loop Success | Grasp Rate | Per-Object Rate |
+|---|---|---:|---:|---:|
+| **`sysmic_pcd_v3.pt`** (Unified 4-Task) | **`SysmicBimanualPlateToTray`** (2-Hand Single Plate/Bowl → Tray) | **19 / 20 (95.0%)** (`10` plates + `9` bowls) | **85.0%** dual-rim | **95.0%** (zero counter clip!) |
+| **`sysmic_pcd_v3.pt`** (Unified 4-Task) | **`SysmicBimanualDualToTray`** (2-Hand 2-Object → Tray) | **16 / 20 (80.0%) BOTH** | **85.0%** (both) | **34 / 40 (85.0%)** |
+| **`sysmic_pcd_v3.pt`** (Unified 4-Task) | `SysmicCounterToTray` (Single-Arm L/R → Tray) | **16 / 20 (80.0%)** | **85.0%** | 80.0% |
+| **`sysmic_pcd_v3.pt`** (Unified 4-Task) | `SysmicPickPlaceCounter` (Single-Arm L/R → Plate/Bowl) | **15 / 20 (75.0%)** | **80.0%** | 75.0% |
+| `sysmic_pcd_v1.pt` (Single-Arm) | Sequential Multi-Object Clearing (5 eps × 2 objs) | **3 / 5 (60.0%) full** | — | **8 / 10 (80.0%)** |
 
 ---
 
@@ -83,10 +88,40 @@ All commands below are run from the **root of the `sysmic-vla` repository**.
 
 ### 1. Evaluate Closed-Loop in RoboCasa (Zero IK, Single-View PCDs + Depth Noise)
 
+**Cooperative Two-Hand Single Plate / Bowl (`SysmicBimanualPlateToTray` — both hands pinch opposite rims!):**
+```bash
+python -m pcd_policy.eval_pcd_policy \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
+  --output-dir pcd_policy/evals/plate_eval \
+  --task SysmicBimanualPlateToTray \
+  --episodes 20 \
+  --num-distractors 1 \
+  --save-videos 2 \
+  --seed 9300
+```
+
+**Simultaneous Two-Hand Clearing (`SysmicBimanualDualToTray` — both arms pick 2 objects at once!):**
+```bash
+python -m pcd_policy.eval_pcd_policy \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
+  --output-dir pcd_policy/evals/bimanual_eval \
+  --task SysmicBimanualDualToTray \
+  --episodes 20 \
+  --num-distractors 1 \
+  --save-videos 2 \
+  --seed 9200
+```
+
+**Watch Live in Interactive 3D MuJoCo Viewer (zero IK):**
+```bash
+python -m pcd_policy.view_pcd_policy --task SysmicBimanualPlateToTray --episodes 5
+python -m pcd_policy.view_pcd_policy --task SysmicBimanualDualToTray --episodes 5
+```
+
 **Counter → Onboard Carry Tray (`SysmicCounterToTray`):**
 ```bash
 python -m pcd_policy.eval_pcd_policy \
-  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
   --output-dir pcd_policy/evals/tray_eval \
   --task SysmicCounterToTray \
   --episodes 20 \
@@ -98,7 +133,7 @@ python -m pcd_policy.eval_pcd_policy \
 **Counter → Plate / Bowl (`SysmicPickPlaceCounter`):**
 ```bash
 python -m pcd_policy.eval_pcd_policy \
-  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v1.pt \
+  --checkpoint pcd_policy/checkpoints/sysmic_pcd_v3.pt \
   --output-dir pcd_policy/evals/pnp_eval \
   --task SysmicPickPlaceCounter \
   --episodes 20 \

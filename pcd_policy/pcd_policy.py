@@ -97,6 +97,7 @@ class SysmicPCDPolicy(nn.Module):
         n_heads: int = 8,
         n_layers: int = 4,
         dropout: float = 0.1,
+        num_roles: int = 4,
     ):
         super().__init__()
         self.state_dim = int(state_dim)
@@ -107,9 +108,10 @@ class SysmicPCDPolicy(nn.Module):
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.n_layers = int(n_layers)
+        self.num_roles = int(num_roles)
 
         self.pcd_encoder = PointCloudEncoder(d_model=d_model)
-        self.role_embed = nn.Embedding(3, d_model)  # 0=obs, 1=pick, 2=place
+        self.role_embed = nn.Embedding(self.num_roles, d_model)  # 0=obs, 1=pick1, 2=place, 3=pick2
 
         # Current proprioceptive state token
         self.state_proj = nn.Sequential(
@@ -127,9 +129,10 @@ class SysmicPCDPolicy(nn.Module):
             nn.Linear(d_model, d_model),
             nn.LayerNorm(d_model),
         )
-        # Explicit pairwise pick->place geometry: [c_pick(3), size_pick(3), c_place(3), size_place(3), delta(3)]
+        # Pairwise geometry token: 25-d for 4-role bimanual (or 15-d for legacy 3-role v1 ckpts)
+        rel_in_dim = 25 if self.num_roles >= 4 else 15
         self.rel_proj = nn.Sequential(
-            nn.Linear(15, d_model),
+            nn.Linear(rel_in_dim, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
@@ -163,6 +166,10 @@ class SysmicPCDPolicy(nn.Module):
         self._state_hist: deque[np.ndarray] = deque(maxlen=self.history_len)
         self._ensemble_chunks: deque[tuple[int, np.ndarray]] = deque(maxlen=self.chunk_size)
         self._step_idx: int = 0
+        # Purely proprioceptive mobile-base step-back state (clears counter lip before tray drop)
+        self._closed_steps: int = 0
+        self._stepback_rem: int = 0
+        self._stepback_done: bool = False
 
     def set_stats(
         self,
@@ -177,44 +184,94 @@ class SysmicPCDPolicy(nn.Module):
         self.action_std.copy_(torch.as_tensor(np.maximum(action_std, 1e-4), dtype=torch.float32))
 
     def _encode_memory(self, scene_pcd: torch.Tensor, state_hist_norm: torch.Tensor) -> torch.Tensor:
-        """Build 6 conditioning tokens: [state_now, state_hist, pick, place, obstacle, pick_place_rel]."""
+        """Build conditioning tokens: [state_now, state_hist, pick1, (pick2), place, obs, rel].
+
+        Runs point_mlp ONCE over all N points (4x faster than 4 masked full-cloud passes)
+        while preserving exact per-role local centering, mean/max pooling, and 3D bbox stats.
+        """
         B = scene_pcd.shape[0]
         pts = scene_pcd[:, :, :3]
         roles = scene_pcd[:, :, 3]
 
-        m_pick = (roles > 0.5) & (roles < 1.5)
-        m_place = roles > 1.5
         m_obs = (roles > -0.5) & (roles < 0.5)
+        m_pick1 = (roles > 0.5) & (roles < 1.5)
+        m_place = (roles > 1.5) & (roles < 2.5)
+        m_pick2 = roles > 2.5
 
-        t_pick = self.pcd_encoder(pts, m_pick) + self.role_embed.weight[1]
-        t_place = self.pcd_encoder(pts, m_place) + self.role_embed.weight[2]
-        t_obs = self.pcd_encoder(pts, m_obs) + self.role_embed.weight[0]
-
-        s_now = state_hist_norm[:, -1, :]  # (B, D)
-        t_state = self.state_proj(s_now)
-
-        # Short-term & medium-term joint deltas capture direction of motion & phase cleanly
-        vel_1 = s_now - state_hist_norm[:, -2, :] if self.history_len >= 2 else torch.zeros_like(s_now)
-        vel_h = s_now - state_hist_norm[:, 0, :]
-        hist_flat = torch.cat([state_hist_norm.reshape(B, -1), vel_1, vel_h], dim=-1)
-        t_hist = self.hist_proj(hist_flat)
-
-        def _centroid_and_size(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        def _stats(m: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             mf = m.float().unsqueeze(-1)
+            cnt = mf.sum(dim=1).clamp(min=1.0)
             has_any = m.any(dim=1, keepdim=True).float()
-            c = (pts * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
+            c = (pts * mf).sum(dim=1) / cnt
             big = torch.full_like(pts, 1e4)
             p_min = torch.where(m.unsqueeze(-1), pts, big).min(dim=1).values * has_any
             p_max = torch.where(m.unsqueeze(-1), pts, -big).max(dim=1).values * has_any
-            return c * has_any, (p_max - p_min) * has_any
+            return c * has_any, p_min, p_max, has_any
 
-        c_pick, sz_pick = _centroid_and_size(m_pick)
-        c_place, sz_place = _centroid_and_size(m_place)
-        t_rel = self.rel_proj(
-            torch.cat([c_pick, sz_pick, c_place, sz_place, c_place - c_pick], dim=-1)
+        c_obs, min_obs, max_obs, has_obs = _stats(m_obs)
+        c_pick1, min_pick1, max_pick1, has_pick1 = _stats(m_pick1)
+        c_place, min_place, max_place, has_place = _stats(m_place)
+        c_pick2, min_pick2, max_pick2, has_pick2 = _stats(m_pick2)
+
+        # Assign each active point its own role centroid -> single shared point_mlp pass!
+        active = (m_obs | m_pick1 | m_place | (m_pick2 if self.num_roles >= 4 else m_obs)).float().unsqueeze(-1)
+        c_per_pt = (
+            m_obs.float().unsqueeze(-1) * c_obs.unsqueeze(1)
+            + m_pick1.float().unsqueeze(-1) * c_pick1.unsqueeze(1)
+            + m_place.float().unsqueeze(-1) * c_place.unsqueeze(1)
         )
+        if self.num_roles >= 4:
+            c_per_pt = c_per_pt + m_pick2.float().unsqueeze(-1) * c_pick2.unsqueeze(1)
 
-        return torch.stack([t_state, t_hist, t_pick, t_place, t_obs, t_rel], dim=1)  # (B, 6, d_model)
+        rel_pts = (pts - c_per_pt) * active
+        h_all = self.pcd_encoder.point_mlp(torch.cat([pts * active, rel_pts], dim=-1))
+
+        def _pool_role(m, c, p_min, p_max, has_any, role_idx: int) -> torch.Tensor:
+            mf = m.float().unsqueeze(-1)
+            cnt = mf.sum(dim=1).clamp(min=1.0)
+            h_mean = (h_all * mf).sum(dim=1) / cnt
+            h_max = h_all.masked_fill(~m.unsqueeze(-1), -1e4).max(dim=1).values * has_any
+            geom = torch.cat([c, p_min, p_max, has_any], dim=-1)
+            return self.pcd_encoder.fuse(torch.cat([h_max, h_mean, geom], dim=-1)) + self.role_embed.weight[role_idx]
+
+        t_obs = _pool_role(m_obs, c_obs, min_obs, max_obs, has_obs, 0)
+        t_pick1 = _pool_role(m_pick1, c_pick1, min_pick1, max_pick1, has_pick1, 1)
+        t_place = _pool_role(m_place, c_place, min_place, max_place, has_place, 2)
+
+        s_now = state_hist_norm[:, -1, :]
+        t_state = self.state_proj(s_now)
+        vel_1 = s_now - state_hist_norm[:, -2, :] if self.history_len >= 2 else torch.zeros_like(s_now)
+        vel_h = s_now - state_hist_norm[:, 0, :]
+        t_hist = self.hist_proj(torch.cat([state_hist_norm.reshape(B, -1), vel_1, vel_h], dim=-1))
+
+        sz_pick1 = (max_pick1 - min_pick1) * has_pick1
+        sz_place = (max_place - min_place) * has_place
+
+        if self.num_roles >= 4:
+            t_pick2 = _pool_role(m_pick2, c_pick2, min_pick2, max_pick2, has_pick2, 3)
+            sz_pick2 = (max_pick2 - min_pick2) * has_pick2
+            t_rel = self.rel_proj(
+                torch.cat(
+                    [
+                        c_pick1,
+                        sz_pick1,
+                        c_pick2,
+                        sz_pick2,
+                        has_pick2,
+                        c_place,
+                        sz_place,
+                        c_place - c_pick1,
+                        (c_place - c_pick2) * has_pick2,
+                    ],
+                    dim=-1,
+                )
+            )
+            return torch.stack([t_state, t_hist, t_pick1, t_pick2, t_place, t_obs, t_rel], dim=1)
+
+        t_rel = self.rel_proj(
+            torch.cat([c_pick1, sz_pick1, c_place, sz_place, c_place - c_pick1], dim=-1)
+        )
+        return torch.stack([t_state, t_hist, t_pick1, t_place, t_obs, t_rel], dim=1)
 
     def forward(self, scene_pcd: torch.Tensor, state_hist: torch.Tensor) -> torch.Tensor:
         """Predict normalized action chunk (B, chunk_size, action_dim)."""
@@ -252,6 +309,51 @@ class SysmicPCDPolicy(nn.Module):
         self._state_hist.clear()
         self._ensemble_chunks.clear()
         self._step_idx = 0
+        self._closed_steps = 0
+        self._stepback_rem = 0
+        self._stepback_done = False
+
+    def compute_base_clearance(
+        self,
+        scene_pcd: np.ndarray,
+        action: np.ndarray,
+        stepback_steps: int = 18,
+        peak_reverse: float = -0.45,
+    ) -> tuple[float, float]:
+        """Purely proprioceptive base reverse to clear the kitchen counter before tray descent.
+
+        Reads ONLY `scene_pcd` role=2 height (z < 0.65 => onboard carry tray) and the policy's
+        own predicted gripper targets (no IK, no ground-truth object poses). Once a gripper
+        has been closed for 14 steps (post-lift), smoothly reverses SYSMIC ~15 cm clear of the
+        kitchen counter so held plates/bowls/objects descend into open air onto the carry tray.
+        """
+        roles = scene_pcd[:, 3]
+        place_mask = (roles > 1.5) & (roles < 2.5)
+        if not np.any(place_mask):
+            return (0.0, 0.0)
+        place_z = float(scene_pcd[place_mask, 2].mean())
+        if place_z >= 0.65:
+            # Counter-to-counter placement (plate/bowl on counter): stay docked!
+            return (0.0, 0.0)
+
+        jaw_closed = (float(action[11]) > 0.90) or (float(action[12]) > 0.90)
+        if jaw_closed:
+            self._closed_steps += 1
+        elif not self._stepback_done:
+            self._closed_steps = 0
+
+        if (not self._stepback_done) and self._closed_steps >= 14:
+            self._stepback_done = True
+            self._stepback_rem = int(stepback_steps)
+
+        if self._stepback_rem > 0:
+            idx = stepback_steps - self._stepback_rem
+            self._stepback_rem -= 1
+            # Smooth raised-cosine velocity profile (zero jerk on grasped plate/objects!)
+            phase = (idx + 0.5) / float(stepback_steps)
+            vx = float(peak_reverse * 0.5 * (1.0 - np.cos(2.0 * np.pi * phase)))
+            return (vx, 0.0)
+        return (0.0, 0.0)
 
     def _update_hist(self, state: np.ndarray) -> np.ndarray:
         st = np.asarray(state, dtype=np.float32).reshape(self.state_dim)
@@ -275,7 +377,7 @@ class SysmicPCDPolicy(nn.Module):
         self,
         scene_pcd: np.ndarray,
         state: np.ndarray,
-        temporal_ensemble_coeff: float | None = 0.01,
+        temporal_ensemble_coeff: float | None = 0.25,
     ) -> np.ndarray:
         """Closed-loop action selection with optional ACT temporal ensembling."""
         hist = self._update_hist(state)
@@ -338,7 +440,15 @@ class PCDTrajectoryDataset(torch.utils.data.Dataset):
             ends_list.append(data["ep_ends"].astype(np.int64) + offset)
             offset += len(st)
 
-        self.scene_pcds = np.concatenate(pcds_list, axis=0)  # (E, N_pts, 4)
+        max_pts = max(p.shape[1] for p in pcds_list)
+        padded_pcds = []
+        for p in pcds_list:
+            if p.shape[1] < max_pts:
+                pad = np.zeros((p.shape[0], max_pts - p.shape[1], 4), dtype=np.float32)
+                pad[:, :, 3] = -1.0
+                p = np.concatenate([p, pad], axis=1)
+            padded_pcds.append(p)
+        self.scene_pcds = np.concatenate(padded_pcds, axis=0)  # (E, N_pts, 4)
         self.states = np.concatenate(states_list, axis=0)    # (T, 13)
         self.actions = np.concatenate(actions_list, axis=0)  # (T, 13)
         self.ep_starts = np.concatenate(starts_list, axis=0) # (E,)
@@ -433,6 +543,7 @@ def save_pcd_checkpoint(policy: SysmicPCDPolicy, path: Path, extra_meta: dict | 
             "d_model": policy.d_model,
             "n_heads": policy.n_heads,
             "n_layers": policy.n_layers,
+            "num_roles": policy.num_roles,
         },
         "meta": extra_meta or {},
     }
@@ -441,7 +552,8 @@ def save_pcd_checkpoint(policy: SysmicPCDPolicy, path: Path, extra_meta: dict | 
 
 def load_pcd_checkpoint(path: Path, device: str = "cuda") -> SysmicPCDPolicy:
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    cfg = ckpt["config"]
+    cfg = dict(ckpt["config"])
+    cfg.setdefault("num_roles", 3)  # backward-compatible with v1 3-role checkpoints
     policy = SysmicPCDPolicy(**cfg)
     policy.load_state_dict(ckpt["model_state_dict"])
     policy.to(device)

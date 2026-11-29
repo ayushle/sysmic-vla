@@ -179,7 +179,7 @@ def run_multi_object_sim(
     num_objects: int = 2,
     max_steps_per_obj: int = 220,
     inject_vla_noise: bool = True,
-    temporal_ensemble_coeff: float | None = 0.01,
+    temporal_ensemble_coeff: float | None = 0.25,
     seed: int = 9500,
     save_videos: int = 3,
     device: str = "cuda",
@@ -272,7 +272,8 @@ def run_multi_object_sim(
                         )
                         if frames is not None:
                             frames.append(_render_quad_frame(env, renderer))
-                        step_13dof(env, action)
+                        base_cmd = policy.compute_base_clearance(scene_pcd, action)
+                        step_13dof(env, action, base=base_cmd)
                         steps_used = step + 1
 
                         for side in ("left", "right"):
@@ -404,7 +405,15 @@ def run_real_pcd_plan(
 
         pick_raw = clouds_base[pick_name]
         reach_before = check_reachability_base(pick_raw)
-        dx, dy = reach_before["recommended_base_shift_xy"]
+        # Wide receptacles (plate/bowl > 13 cm wide) use cooperative two-hand rim grasp centered at y=0
+        bbox_sz = pick_raw.max(axis=0) - pick_raw.min(axis=0)
+        is_two_hand = bool(min(bbox_sz[0], bbox_sz[1]) > 0.125)
+        if is_two_hand:
+            c_med = np.median(pick_raw, axis=0)
+            dx = float(c_med[0] - 0.34) if c_med[0] > 0.40 else 0.0
+            dy = float(c_med[1])  # center wide plate/bowl directly at y=0 between both shoulders!
+        else:
+            dx, dy = reach_before["recommended_base_shift_xy"]
         # Simulate mobile-base docking shift (objects move by (-dx, -dy) in base_link frame)
         dock_shift = np.array([-dx, -dy, 0.0], dtype=np.float32)
 
@@ -421,15 +430,24 @@ def run_real_pcd_plan(
             ]
 
         reach_after = check_reachability_base(pick_docked)
-        scene_pcd = build_role_tagged_pcd(pick_docked, place_docked, obs_docked)
+        if is_two_hand:
+            y_med = float(np.median(pick_docked[:, 1]))
+            pick1_pts = pick_docked[pick_docked[:, 1] >= y_med]
+            pick2_pts = pick_docked[pick_docked[:, 1] < y_med]
+            scene_pcd = build_role_tagged_pcd(pick1_pts, place_docked, obs_docked, pick2_pts=pick2_pts)
+        else:
+            scene_pcd = build_role_tagged_pcd(pick_docked, place_docked, obs_docked)
         policy.reset_queue()
         hist = np.tile(READY_ACTION_13DOF[None, :], (policy.history_len, 1))
         chunk = policy.predict_chunk(scene_pcd, hist)  # (chunk_size, 13)
 
-        # Measure which arm the learned policy activates (max L1 deviation from ARM_READY)
+        # Measure which arm(s) the learned policy activates (max L1 deviation from ARM_READY)
         left_delta = float(np.max(np.abs(chunk[:, 1:6] - READY_ACTION_13DOF[1:6])))
         right_delta = float(np.max(np.abs(chunk[:, 6:11] - READY_ACTION_13DOF[6:11])))
-        active_arm = "left" if left_delta >= right_delta else "right"
+        if left_delta > 0.35 and right_delta > 0.35:
+            active_arm = "both"
+        else:
+            active_arm = "left" if left_delta >= right_delta else "right"
 
         plan_results.append(
             {
@@ -469,7 +487,7 @@ def main():
     ap.add_argument("--num-objects", type=int, default=2)
     ap.add_argument("--max-steps-per-obj", type=int, default=220)
     ap.add_argument("--no-vla-noise", action="store_true")
-    ap.add_argument("--temporal-ensemble", type=float, default=0.01)
+    ap.add_argument("--temporal-ensemble", type=float, default=0.25)
     ap.add_argument("--no-temporal-ensemble", action="store_true")
     ap.add_argument("--seed", type=int, default=9500)
     ap.add_argument("--save-videos", type=int, default=3)
