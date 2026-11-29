@@ -60,7 +60,7 @@ def evaluate_pcd_policy(
     obj_groups=None,
     num_distractors: int = 1,
     inject_vla_noise: bool = True,
-    temporal_ensemble_coeff: float | None = 0.01,
+    temporal_ensemble_coeff: float | None = 0.25,
     seed: int = 9000,
     save_videos: int = 4,
     device: str = "cuda",
@@ -76,7 +76,11 @@ def evaluate_pcd_policy(
         task=task,
         layout_ids=layout_ids if layout_ids is not None else DEFAULT_TRAIN_LAYOUTS,
         style_ids=style_ids if style_ids is not None else DEFAULT_TRAIN_STYLES,
-        obj_groups=obj_groups if obj_groups is not None else DEFAULT_GRASPABLE_GROUPS,
+        obj_groups=(
+            obj_groups
+            if obj_groups is not None
+            else (("plate", "bowl") if task == "SysmicBimanualPlateToTray" else DEFAULT_GRASPABLE_GROUPS)
+        ),
         num_distractors=num_distractors,
         control_freq=20,
         seed=seed,
@@ -97,8 +101,14 @@ def evaluate_pcd_policy(
             settle_sysmic_ready(env, lift=DEFAULT_READY_LIFT)
             policy.reset_queue()
             lang = env.get_ep_meta()["lang"]
-            obj_id = env.obj_body_id["obj"]
-            init_obj_z = float(env.sim.data.body_xpos[obj_id][2])
+            is_bimanual_dual = task == "SysmicBimanualDualToTray"
+            is_bimanual_plate = task == "SysmicBimanualPlateToTray"
+            if is_bimanual_dual:
+                obj_names = ("obj_a", "obj_b")
+                init_obj_zs = {n: float(env.sim.data.body_xpos[env.obj_body_id[n]][2]) for n in obj_names}
+            else:
+                obj_names = ("obj",)
+                init_obj_zs = {"obj": float(env.sim.data.body_xpos[env.obj_body_id["obj"]][2])}
 
             env.sim.model._model.vis.quality.offsamples = 0
             renderer = mujoco.Renderer(env.sim.model._model, height=tile_h, width=tile_w)
@@ -114,8 +124,9 @@ def evaluate_pcd_policy(
                 if pcd_ok and inject_vla_noise:
                     scene_pcd = augment_pcd_noise(scene_pcd, rng=rng)
 
-                grasped_ever = False
-                max_lift_m = 0.0
+                grasped_map = {n: False for n in obj_names}
+                plate_sides = {"left": False, "right": False}
+                max_lifts = {n: 0.0 for n in obj_names}
                 succeeded = False
                 success_step = -1
                 frames = []
@@ -142,13 +153,17 @@ def evaluate_pcd_policy(
                                 canvas.paste(Image.fromarray(img), ((idx % 2) * tile_w, (idx // 2) * tile_h))
                             frames.append(np.asarray(canvas))
 
-                        step_13dof(env, action)
+                        base_cmd = policy.compute_base_clearance(scene_pcd, action)
+                        step_13dof(env, action, base=base_cmd)
 
-                        for side in ("left", "right"):
-                            if env._check_grasp(env.robots[0].gripper[side], env.objects["obj"]):
-                                grasped_ever = True
-                        curr_z = float(env.sim.data.body_xpos[obj_id][2])
-                        max_lift_m = max(max_lift_m, curr_z - init_obj_z)
+                        for n in obj_names:
+                            for side in ("left", "right"):
+                                if env._check_grasp(env.robots[0].gripper[side], env.objects[n]):
+                                    grasped_map[n] = True
+                                    if is_bimanual_plate:
+                                        plate_sides[side] = True
+                            curr_z = float(env.sim.data.body_xpos[env.obj_body_id[n]][2])
+                            max_lifts[n] = max(max_lifts[n], curr_z - init_obj_zs[n])
 
                         if env._check_success():
                             succeeded = True
@@ -161,6 +176,13 @@ def evaluate_pcd_policy(
                 tag = "PASS" if succeeded else "FAIL"
                 imageio.mimsave(str(video_dir / f"ep_{ep:03d}_{task}_{tag}.mp4"), frames, fps=10)
 
+            grasped_ever = (
+                (plate_sides["left"] and plate_sides["right"])
+                if is_bimanual_plate
+                else all(grasped_map.values())
+            )
+            max_lift_m = min(max_lifts.values()) if is_bimanual_dual else max_lifts["obj"]
+            objs_cleared = env.bimanual_tray_count() if is_bimanual_dual else int(succeeded)
             rec = {
                 "episode": ep,
                 "task": task,
@@ -169,14 +191,19 @@ def evaluate_pcd_policy(
                 "style_id": int(env.style_id),
                 "lang": lang,
                 "grasped": grasped_ever,
+                "grasped_count": sum(plate_sides.values()) if is_bimanual_plate else sum(grasped_map.values()),
+                "objects_cleared": objs_cleared,
                 "max_lift_mm": round(max_lift_m * 1000.0, 1),
                 "success": succeeded,
                 "success_step": success_step,
             }
             results.append(rec)
+            extra = f" cleared={objs_cleared}/2" if is_bimanual_dual else (
+                f" L={plate_sides['left']} R={plate_sides['right']}" if is_bimanual_plate else ""
+            )
             print(
                 f"[pcd-eval {ep+1:2d}/{episodes}] {'PASS' if succeeded else 'FAIL'} | "
-                f"pcd={pcd_ok} grasp={grasped_ever} lift={rec['max_lift_mm']:5.1f}mm | {lang}",
+                f"pcd={pcd_ok} grasp={grasped_ever}{extra} lift={rec['max_lift_mm']:5.1f}mm | {lang}",
                 flush=True,
             )
     finally:
@@ -184,6 +211,8 @@ def evaluate_pcd_policy(
 
     n_ok = sum(r["success"] for r in results)
     n_grasp = sum(r["grasped"] for r in results)
+    total_objs = episodes * (2 if task == "SysmicBimanualDualToTray" else 1)
+    cleared_objs = sum(r["objects_cleared"] for r in results)
     summary = {
         "checkpoint": str(checkpoint),
         "task": task,
@@ -192,6 +221,7 @@ def evaluate_pcd_policy(
         "success_count": n_ok,
         "success_rate": round(100.0 * n_ok / max(episodes, 1), 1),
         "grasp_rate": round(100.0 * n_grasp / max(episodes, 1), 1),
+        "per_object_clear_rate": round(100.0 * cleared_objs / max(total_objs, 1), 1),
         "elapsed_s": round(perf_counter() - t0, 1),
         "results": results,
     }
@@ -199,7 +229,7 @@ def evaluate_pcd_policy(
     report_path.write_text(json.dumps(summary, indent=2))
     print(
         f"\nSYSMIC PCD Eval ({task}): {n_ok}/{episodes} ({summary['success_rate']}%) | "
-        f"grasp={summary['grasp_rate']}% | report={report_path}",
+        f"grasp={summary['grasp_rate']}% | per_obj={summary['per_object_clear_rate']}% | report={report_path}",
         flush=True,
     )
     return summary
@@ -255,7 +285,12 @@ def main():
     ap.add_argument(
         "--task",
         default="SysmicCounterToTray",
-        choices=["SysmicCounterToTray", "SysmicPickPlaceCounter"],
+        choices=[
+            "SysmicCounterToTray",
+            "SysmicPickPlaceCounter",
+            "SysmicBimanualDualToTray",
+            "SysmicBimanualPlateToTray",
+        ],
     )
     ap.add_argument("--episodes", type=int, default=20)
     ap.add_argument("--max-steps", type=int, default=240)
@@ -264,7 +299,7 @@ def main():
     ap.add_argument("--obj-groups", nargs="+", default=None)
     ap.add_argument("--num-distractors", type=int, default=1)
     ap.add_argument("--no-vla-noise", action="store_true")
-    ap.add_argument("--temporal-ensemble", type=float, default=0.01)
+    ap.add_argument("--temporal-ensemble", type=float, default=0.25)
     ap.add_argument("--no-temporal-ensemble", action="store_true")
     ap.add_argument("--seed", type=int, default=9000)
     ap.add_argument("--save-videos", type=int, default=4)

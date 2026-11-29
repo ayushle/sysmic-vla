@@ -45,7 +45,7 @@ def run_live_pcd_viewer(
     max_steps: int = 240,
     num_distractors: int = 1,
     inject_vla_noise: bool = True,
-    temporal_ensemble_coeff: float | None = 0.01,
+    temporal_ensemble_coeff: float | None = 0.25,
     seed: int = 9000,
     realtime: bool = True,
     device: str = "cuda",
@@ -55,7 +55,7 @@ def run_live_pcd_viewer(
         task=task,
         layout_ids=DEFAULT_TRAIN_LAYOUTS,
         style_ids=DEFAULT_TRAIN_STYLES,
-        obj_groups=DEFAULT_GRASPABLE_GROUPS,
+        obj_groups=("plate", "bowl") if task == "SysmicBimanualPlateToTray" else DEFAULT_GRASPABLE_GROUPS,
         num_distractors=num_distractors,
         control_freq=20,
         seed=seed,
@@ -107,7 +107,8 @@ def run_live_pcd_viewer(
                     state,
                     temporal_ensemble_coeff=temporal_ensemble_coeff,
                 )
-                step_13dof(env, action)
+                base_cmd = policy.compute_base_clearance(scene_pcd, action)
+                step_13dof(env, action, base=base_cmd)
                 env.render()
                 if S.viewer_closed(env):
                     return
@@ -141,12 +142,17 @@ def main():
     ap.add_argument(
         "--checkpoint",
         type=Path,
-        default=Path("pcd_policy/checkpoints/sysmic_pcd_v1.pt"),
+        default=Path("pcd_policy/checkpoints/sysmic_pcd_v3.pt"),
     )
     ap.add_argument(
         "--task",
-        default="SysmicCounterToTray",
-        choices=["SysmicCounterToTray", "SysmicPickPlaceCounter"],
+        default="SysmicBimanualPlateToTray",
+        choices=[
+            "SysmicCounterToTray",
+            "SysmicPickPlaceCounter",
+            "SysmicBimanualDualToTray",
+            "SysmicBimanualPlateToTray",
+        ],
     )
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--max-steps", type=int, default=240)

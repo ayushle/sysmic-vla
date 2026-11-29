@@ -91,25 +91,52 @@ def capture_episode_role_pcd(
         clean=True,
         renderer=renderer,
     )
-    pick_pts = clouds.get("obj", np.zeros((0, 3), dtype=np.float32))
-    if len(pick_pts) < 12:
-        return False, np.zeros((0, 4), dtype=np.float32)
-
-    if task == "SysmicPickPlaceCounter":
-        place_pts = clouds.get("container", np.zeros((0, 3), dtype=np.float32))
-        if len(place_pts) < 12:
+    pick2_pts = None
+    if task == "SysmicBimanualDualToTray":
+        pa = clouds.get("obj_a", np.zeros((0, 3), dtype=np.float32))
+        pb = clouds.get("obj_b", np.zeros((0, 3), dtype=np.float32))
+        if len(pa) < 12 or len(pb) < 12:
             return False, np.zeros((0, 4), dtype=np.float32)
-        obs_list = [v for k, v in clouds.items() if k not in ("obj", "container") and len(v) > 0]
-    elif task == "SysmicCounterToTray":
+        # Canonical ordering: left-side (+y) -> role=1 (pick_1), right-side (-y) -> role=3 (pick_2)
+        if float(np.median(pa[:, 1])) >= float(np.median(pb[:, 1])):
+            pick_pts, pick2_pts = pa, pb
+        else:
+            pick_pts, pick2_pts = pb, pa
+        place_pts = sample_sysmic_tray_pcd(rng=rng)
+        obs_list = [v for k, v in clouds.items() if k not in ("obj_a", "obj_b") and len(v) > 0]
+    elif task == "SysmicBimanualPlateToTray":
+        plate_pts = clouds.get("obj", np.zeros((0, 3), dtype=np.float32))
+        if len(plate_pts) < 24:
+            return False, np.zeros((0, 4), dtype=np.float32)
+        # Split single plate/bowl cloud at y median: left rim (+y) -> role=1, right rim (-y) -> role=3
+        y_med = float(np.median(plate_pts[:, 1]))
+        pick_pts = plate_pts[plate_pts[:, 1] >= y_med]
+        pick2_pts = plate_pts[plate_pts[:, 1] < y_med]
+        if len(pick_pts) < 8 or len(pick2_pts) < 8:
+            return False, np.zeros((0, 4), dtype=np.float32)
         place_pts = sample_sysmic_tray_pcd(rng=rng)
         obs_list = [v for k, v in clouds.items() if k != "obj" and len(v) > 0]
     else:
-        raise ValueError(f"Unsupported task: {task}")
+        pick_pts = clouds.get("obj", np.zeros((0, 3), dtype=np.float32))
+        if len(pick_pts) < 12:
+            return False, np.zeros((0, 4), dtype=np.float32)
+
+        if task == "SysmicPickPlaceCounter":
+            place_pts = clouds.get("container", np.zeros((0, 3), dtype=np.float32))
+            if len(place_pts) < 12:
+                return False, np.zeros((0, 4), dtype=np.float32)
+            obs_list = [v for k, v in clouds.items() if k not in ("obj", "container") and len(v) > 0]
+        elif task == "SysmicCounterToTray":
+            place_pts = sample_sysmic_tray_pcd(rng=rng)
+            obs_list = [v for k, v in clouds.items() if k != "obj" and len(v) > 0]
+        else:
+            raise ValueError(f"Unsupported task: {task}")
 
     scene_pcd = build_role_tagged_pcd(
         pick_pts=pick_pts,
         place_pts=place_pts,
         obstacle_pts_list=obs_list,
+        pick2_pts=pick2_pts,
         rng=rng,
     )
     return True, scene_pcd
@@ -149,7 +176,7 @@ def collect_pcd_dataset(
     cursor = 0
     reasons: dict[str, int] = {}
     task_counts = {t: 0 for t in tasks}
-    arm_counts = {"left": 0, "right": 0}
+    arm_counts = {"left": 0, "right": 0, "both": 0}
     rng = np.random.default_rng(seed)
     preview_dir = output_path.parent / f"{output_path.stem}_previews"
     t0 = perf_counter()
@@ -162,7 +189,11 @@ def collect_pcd_dataset(
             task=task,
             layout_ids=layout_ids if layout_ids is not None else DEFAULT_TRAIN_LAYOUTS,
             style_ids=style_ids if style_ids is not None else DEFAULT_TRAIN_STYLES,
-            obj_groups=obj_groups if obj_groups is not None else DEFAULT_GRASPABLE_GROUPS,
+            obj_groups=(
+                obj_groups
+                if obj_groups is not None
+                else (("plate", "bowl") if task == "SysmicBimanualPlateToTray" else DEFAULT_GRASPABLE_GROUPS)
+            ),
             num_distractors=num_distractors,
             control_freq=20,
             seed=seed + idx * 5000,
@@ -300,7 +331,12 @@ def main():
         "--tasks",
         nargs="+",
         default=["SysmicPickPlaceCounter", "SysmicCounterToTray"],
-        choices=["SysmicPickPlaceCounter", "SysmicCounterToTray"],
+        choices=[
+            "SysmicPickPlaceCounter",
+            "SysmicCounterToTray",
+            "SysmicBimanualDualToTray",
+            "SysmicBimanualPlateToTray",
+        ],
     )
     ap.add_argument("--num-episodes", type=int, default=80)
     ap.add_argument("--max-attempts", type=int, default=None)
